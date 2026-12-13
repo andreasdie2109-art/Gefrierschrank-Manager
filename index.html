@@ -766,6 +766,53 @@
       border-bottom: none;
     }
 
+
+    /* Cloud Sync Panel */
+    .sync-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 16px;
+      margin-bottom: 16px;
+      box-shadow: var(--shadow);
+    }
+    .sync-status-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .sync-dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      margin-right: 6px;
+      background: #94a3b8;
+    }
+    .sync-dot.online { background: var(--green); }
+    .sync-dot.syncing { background: var(--amber); }
+    .sync-dot.error { background: var(--red); }
+    .sync-fields {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .sql-box {
+      margin-top: 12px;
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 12px;
+      border-radius: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      overflow-x: auto;
+      white-space: pre;
+    }
+
     /* Toast */
     .toast {
       position: fixed;
@@ -1727,6 +1774,337 @@
           }
         }
       });
+
+
+      // 3. Automatische Synchronisation (Firebase Realtime Database oder Supabase)
+      var SYNC_CFG_KEY = "frostbox_sync_cfg_v1";
+      var syncConfig = {
+        provider: "none", // "none" | "firebase" | "supabase"
+        room: "familie-frostbox",
+        firebaseUrl: "",
+        firebaseSecret: "",
+        supabaseUrl: "",
+        supabaseKey: "",
+        supabaseTable: "frostbox_state"
+      };
+      var syncStatus = "Lokal (kein Cloud-Sync aktiv)";
+      var syncStateClass = "";
+      var eventSourceRef = null;
+      var pollTimerRef = null;
+      var isApplyingRemote = false;
+
+      function loadSyncConfig() {
+        var raw = safeStorage.get(SYNC_CFG_KEY);
+        if (raw) {
+          try {
+            var p = JSON.parse(raw);
+            if (p && typeof p === "object") {
+              Object.assign(syncConfig, p);
+            }
+          } catch (e) {}
+        }
+      }
+
+      function saveSyncConfig() {
+        safeStorage.set(SYNC_CFG_KEY, JSON.stringify(syncConfig));
+      }
+
+      function setSyncStatus(text, cls) {
+        syncStatus = text;
+        syncStateClass = cls || "";
+        var dot = document.getElementById("syncDot");
+        var lbl = document.getElementById("syncStatusText");
+        if (dot) dot.className = "sync-dot " + syncStateClass;
+        if (lbl) lbl.textContent = syncStatus;
+      }
+
+      function buildPayload() {
+        return {
+          items: state.items,
+          drawers: state.drawers,
+          history: state.history,
+          updatedAt: Date.now(),
+          updatedBy: state.user || "Familie"
+        };
+      }
+
+      function applyRemotePayload(remote) {
+        if (!remote || !Array.isArray(remote.items) || !remote.drawers) return;
+        var localJson = JSON.stringify({ items: state.items, drawers: state.drawers });
+        var remoteJson = JSON.stringify({ items: remote.items, drawers: remote.drawers });
+        if (localJson === remoteJson) return;
+
+        isApplyingRemote = true;
+        state.items = remote.items;
+        state.drawers = remote.drawers;
+        if (Array.isArray(remote.history)) state.history = remote.history;
+        saveState();
+        render();
+        isApplyingRemote = false;
+        showToast("☁️ Synchronisiert von " + (remote.updatedBy || "anderem Gerät"));
+      }
+
+      function cleanFirebaseBaseUrl(url) {
+        return String(url || "").trim().replace(/\/+$/, "").replace(/\.json$/i, "");
+      }
+
+      function pushToCloud() {
+        if (isApplyingRemote || syncConfig.provider === "none") return;
+        var room = (syncConfig.room || "familie-frostbox").trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+        var payload = buildPayload();
+
+        if (syncConfig.provider === "firebase") {
+          var base = cleanFirebaseBaseUrl(syncConfig.firebaseUrl);
+          if (!base) return;
+          var authParam = syncConfig.firebaseSecret ? ("?auth=" + encodeURIComponent(syncConfig.firebaseSecret.trim())) : "";
+          var endpoint = base + "/frostbox/" + encodeURIComponent(room) + ".json" + authParam;
+          setSyncStatus("Sende Änderungen...", "syncing");
+          fetch(endpoint, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          }).then(function (r) {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            setSyncStatus("Live verbunden (Firebase)", "online");
+          }).catch(function () {
+            setSyncStatus("Sync-Fehler (Firebase prüfen)", "error");
+          });
+        } else if (syncConfig.provider === "supabase") {
+          var sbUrl = String(syncConfig.supabaseUrl || "").trim().replace(/\/+$/, "");
+          var sbKey = String(syncConfig.supabaseKey || "").trim();
+          var tbl = String(syncConfig.supabaseTable || "frostbox_state").trim();
+          if (!sbUrl || !sbKey) return;
+          setSyncStatus("Sende Änderungen...", "syncing");
+          fetch(sbUrl + "/rest/v1/" + encodeURIComponent(tbl) + "?on_conflict=room_id", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "apikey": sbKey,
+              "Authorization": "Bearer " + sbKey,
+              "Prefer": "resolution=merge-duplicates,return=minimal"
+            },
+            body: JSON.stringify([{
+              room_id: room,
+              data: payload,
+              updated_at: new Date().toISOString()
+            }])
+          }).then(function (r) {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            setSyncStatus("Verbunden (Supabase)", "online");
+          }).catch(function () {
+            setSyncStatus("Sync-Fehler (Supabase prüfen)", "error");
+          });
+        }
+      }
+
+      function pullFromCloud() {
+        if (syncConfig.provider === "none") return;
+        var room = (syncConfig.room || "familie-frostbox").trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+
+        if (syncConfig.provider === "firebase") {
+          var base = cleanFirebaseBaseUrl(syncConfig.firebaseUrl);
+          if (!base) return;
+          var authParam = syncConfig.firebaseSecret ? ("?auth=" + encodeURIComponent(syncConfig.firebaseSecret.trim())) : "";
+          fetch(base + "/frostbox/" + encodeURIComponent(room) + ".json" + authParam)
+            .then(function (r) {
+              if (!r.ok) throw new Error("HTTP " + r.status);
+              return r.json();
+            })
+            .then(function (data) {
+              if (data) applyRemotePayload(data);
+              setSyncStatus("Live verbunden (Firebase)", "online");
+            })
+            .catch(function () {
+              setSyncStatus("Sync-Fehler (Firebase prüfen)", "error");
+            });
+        } else if (syncConfig.provider === "supabase") {
+          var sbUrl = String(syncConfig.supabaseUrl || "").trim().replace(/\/+$/, "");
+          var sbKey = String(syncConfig.supabaseKey || "").trim();
+          var tbl = String(syncConfig.supabaseTable || "frostbox_state").trim();
+          if (!sbUrl || !sbKey) return;
+          fetch(sbUrl + "/rest/v1/" + encodeURIComponent(tbl) + "?room_id=eq." + encodeURIComponent(room) + "&select=data", {
+            headers: {
+              "apikey": sbKey,
+              "Authorization": "Bearer " + sbKey
+            }
+          })
+            .then(function (r) {
+              if (!r.ok) throw new Error("HTTP " + r.status);
+              return r.json();
+            })
+            .then(function (rows) {
+              if (Array.isArray(rows) && rows[0] && rows[0].data) {
+                applyRemotePayload(rows[0].data);
+              }
+              setSyncStatus("Verbunden (Supabase)", "online");
+            })
+            .catch(function () {
+              setSyncStatus("Sync-Fehler (Supabase prüfen)", "error");
+            });
+        }
+      }
+
+      function stopRealtimeListeners() {
+        if (eventSourceRef) {
+          try { eventSourceRef.close(); } catch (e) {}
+          eventSourceRef = null;
+        }
+        if (pollTimerRef) {
+          clearInterval(pollTimerRef);
+          pollTimerRef = null;
+        }
+      }
+
+      function startRealtimeSync() {
+        stopRealtimeListeners();
+        if (syncConfig.provider === "none") {
+          setSyncStatus("Lokal (kein Cloud-Sync aktiv)", "");
+          return;
+        }
+
+        pullFromCloud();
+
+        if (syncConfig.provider === "firebase") {
+          var base = cleanFirebaseBaseUrl(syncConfig.firebaseUrl);
+          var room = (syncConfig.room || "familie-frostbox").trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+          if (base && typeof EventSource !== "undefined") {
+            var authParam = syncConfig.firebaseSecret ? ("?auth=" + encodeURIComponent(syncConfig.firebaseSecret.trim())) : "";
+            var streamUrl = base + "/frostbox/" + encodeURIComponent(room) + ".json" + authParam;
+            try {
+              var es = new EventSource(streamUrl);
+              es.addEventListener("put", function () { pullFromCloud(); });
+              es.addEventListener("patch", function () { pullFromCloud(); });
+              es.onerror = function () { setSyncStatus("Verbindung wird gehalten...", "syncing"); };
+              eventSourceRef = es;
+            } catch (e) {}
+          }
+          pollTimerRef = setInterval(pullFromCloud, 15000);
+        } else if (syncConfig.provider === "supabase") {
+          pollTimerRef = setInterval(pullFromCloud, 5000);
+        }
+      }
+
+      var originalSaveState = saveState;
+      saveState = function () {
+        originalSaveState();
+        pushToCloud();
+      };
+
+      function renderSyncSection() {
+        var isFb = syncConfig.provider === "firebase";
+        var isSb = syncConfig.provider === "supabase";
+        var sqlSnippet =
+          "create table if not exists public.frostbox_state (
+" +
+          "  room_id text primary key,
+" +
+          "  data jsonb not null,
+" +
+          "  updated_at timestamptz default now()
+" +
+          ");
+" +
+          "grant select, insert, update on public.frostbox_state to anon, authenticated;";
+
+        return (
+          '<div class="sync-card">' +
+            '<div class="sync-status-row">' +
+              '<div>' +
+                '<h3 style="margin:0;font-size:16px;">Automatische Familien-Synchronisation</h3>' +
+                '<p style="margin:2px 0 0;font-size:12px;color:var(--text-muted);">Gleiche Zugangsdaten auf beiden iPads eintragen, damit Änderungen automatisch synchronisiert werden.</p>' +
+              '</div>' +
+              '<div style="font-size:12px;font-weight:700;"><span id="syncDot" class="sync-dot ' + syncStateClass + '"></span><span id="syncStatusText">' + escapeHtml(syncStatus) + '</span></div>' +
+            '</div>' +
+            '<div class="sync-fields">' +
+              '<div class="form-group">' +
+                '<label for="syncProviderSelect">Cloud-Anbieter</label>' +
+                '<select id="syncProviderSelect" class="form-control">' +
+                  '<option value="none"' + (syncConfig.provider === "none" ? " selected" : "") + '>Nur lokal auf diesem Gerät</option>' +
+                  '<option value="firebase"' + (isFb ? " selected" : "") + '>Firebase Realtime Database (Live-Stream)</option>' +
+                  '<option value="supabase"' + (isSb ? " selected" : "") + '>Supabase (Postgres REST)</option>' +
+                '</select>' +
+              '</div>' +
+              '<div class="form-group">' +
+                '<label for="syncRoomInput">Familien-Raum / ID</label>' +
+                '<input type="text" id="syncRoomInput" class="form-control" value="' + escapeHtml(syncConfig.room) + '" placeholder="z. B. familie-frostbox" />' +
+              '</div>' +
+            '</div>' +
+            (isFb
+              ? '<div class="sync-fields">' +
+                  '<div class="form-group full"><label for="fbUrlInput">Firebase Database URL</label>' +
+                  '<input type="url" id="fbUrlInput" class="form-control" value="' + escapeHtml(syncConfig.firebaseUrl) + '" placeholder="https://dein-projekt-default-rtdb.europe-west1.firebasedatabase.app" /></div>' +
+                  '<div class="form-group full"><label for="fbSecretInput">Database Secret / Auth (optional)</label>' +
+                  '<input type="password" id="fbSecretInput" class="form-control" value="' + escapeHtml(syncConfig.firebaseSecret) + '" placeholder="Leer lassen, falls Test-/Familienregeln offen sind" /></div>' +
+                '</div>'
+              : '') +
+            (isSb
+              ? '<div class="sync-fields">' +
+                  '<div class="form-group"><label for="sbUrlInput">Supabase Project URL</label>' +
+                  '<input type="url" id="sbUrlInput" class="form-control" value="' + escapeHtml(syncConfig.supabaseUrl) + '" placeholder="https://xyz.supabase.co" /></div>' +
+                  '<div class="form-group"><label for="sbKeyInput">Supabase Publishable / Anon Key</label>' +
+                  '<input type="password" id="sbKeyInput" class="form-control" value="' + escapeHtml(syncConfig.supabaseKey) + '" placeholder="sb_publishable_... oder anon key" /></div>' +
+                  '<div class="form-group"><label for="sbTableInput">Tabellenname</label>' +
+                  '<input type="text" id="sbTableInput" class="form-control" value="' + escapeHtml(syncConfig.supabaseTable) + '" /></div>' +
+                  '<div class="form-group full"><label>Einmaliges SQL im Supabase SQL Editor</label><div class="sql-box">' + escapeHtml(sqlSnippet) + '</div></div>' +
+                '</div>'
+              : '') +
+            '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">' +
+              '<button type="button" id="saveSyncBtn" class="btn btn-primary btn-sm">✓ Sync speichern &amp; verbinden</button>' +
+              '<button type="button" id="pullNowBtn" class="btn btn-secondary btn-sm">↻ Jetzt abrufen</button>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      var originalRenderHistoryView = renderHistoryView;
+      renderHistoryView = function () {
+        return renderSyncSection() + originalRenderHistoryView();
+      };
+
+      var originalBindBackupEvents = bindBackupEvents;
+      bindBackupEvents = function () {
+        originalBindBackupEvents();
+        var provSel = document.getElementById("syncProviderSelect");
+        if (provSel) {
+          provSel.addEventListener("change", function () {
+            syncConfig.provider = provSel.value;
+            saveSyncConfig();
+            render();
+          });
+        }
+        var saveSyncBtn = document.getElementById("saveSyncBtn");
+        if (saveSyncBtn) {
+          saveSyncBtn.addEventListener("click", function () {
+            syncConfig.provider = document.getElementById("syncProviderSelect").value;
+            syncConfig.room = document.getElementById("syncRoomInput").value.trim() || "familie-frostbox";
+            var fbUrlEl = document.getElementById("fbUrlInput");
+            var fbSecEl = document.getElementById("fbSecretInput");
+            var sbUrlEl = document.getElementById("sbUrlInput");
+            var sbKeyEl = document.getElementById("sbKeyInput");
+            var sbTblEl = document.getElementById("sbTableInput");
+            if (fbUrlEl) syncConfig.firebaseUrl = fbUrlEl.value.trim();
+            if (fbSecEl) syncConfig.firebaseSecret = fbSecEl.value.trim();
+            if (sbUrlEl) syncConfig.supabaseUrl = sbUrlEl.value.trim();
+            if (sbKeyEl) syncConfig.supabaseKey = sbKeyEl.value.trim();
+            if (sbTblEl) syncConfig.supabaseTable = sbTblEl.value.trim() || "frostbox_state";
+
+            saveSyncConfig();
+            startRealtimeSync();
+            pushToCloud();
+            showToast("Sync-Einstellungen gespeichert");
+          });
+        }
+        var pullNowBtn = document.getElementById("pullNowBtn");
+        if (pullNowBtn) {
+          pullNowBtn.addEventListener("click", function () {
+            pullFromCloud();
+            showToast("Abgleich gestartet...");
+          });
+        }
+      };
+
+      loadSyncConfig();
+      startRealtimeSync();
 
       // Initiales Rendering
       render();
