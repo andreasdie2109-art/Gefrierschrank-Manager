@@ -1994,16 +1994,11 @@
         var isFb = syncConfig.provider === "firebase";
         var isSb = syncConfig.provider === "supabase";
         var sqlSnippet =
-          "create table if not exists public.frostbox_state (
-" +
-          "  room_id text primary key,
-" +
-          "  data jsonb not null,
-" +
-          "  updated_at timestamptz default now()
-" +
-          ");
-" +
+          "create table if not exists public.frostbox_state (\n" +
+          "  room_id text primary key,\n" +
+          "  data jsonb not null,\n" +
+          "  updated_at timestamptz default now()\n" +
+          ");\n" +
           "grant select, insert, update on public.frostbox_state to anon, authenticated;";
 
         return (
